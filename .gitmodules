@@ -1,0 +1,8 @@
+[submodule "third_party/MonoFusion"]
+	path = third_party/MonoFusion
+	url = https://github.com/Z1hanW/MonoFusion.git
+	ignore = dirty
+[submodule "third_party/EgoMono4D"]
+	path = third_party/EgoMono4D
+	url = https://github.com/michaelyuancb/egomono4d.git
+	ignore = dirty

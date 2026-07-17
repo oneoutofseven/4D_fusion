@@ -1,0 +1,181 @@
+diff --git a/egomono4d/dataset/dataset_custom.py b/egomono4d/dataset/dataset_custom.py
+index 32584a3..d34c6d3 100644
+--- a/egomono4d/dataset/dataset_custom.py
++++ b/egomono4d/dataset/dataset_custom.py
+@@ -17,7 +17,7 @@ from ..misc.data_util import pil_resize_to_center_crop, compute_patch_cropped_sh
+ 
+ class DatasetCustom(Dataset):
+ 
+-    def __init__(self, cfg, args, max_frame=360) -> None:
++    def __init__(self, cfg, args, max_frame=None) -> None:
+         
+         self.resize_shape = cfg.preprocess.resize_shape
+         self.patch_shape = compute_patch_cropped_shape(self.resize_shape, cfg.preprocess.patch_size)
+@@ -25,13 +25,15 @@ class DatasetCustom(Dataset):
+         step_overlap = args.step_overlap
+         frames_dir = args.frames_dir
+         cache_folder = frames_dir.replace('/', '_')
++        cache_folder += f"_max{max_frame}" if max_frame is not None else "_all"
+         cache_dir = os.path.join(args.cache_dir, str(self.resize_shape)+"_"+str(self.patch_shape)+cache_folder)
+         cache_dir = cache_dir.replace(',', '_').replace(' ', '').replace('(','').replace(')','')
+-        if not os.path.exists(cache_dir):
++        sequence_file = os.path.join(cache_dir, "frame_sequence.json")
++        if not os.path.exists(sequence_file) or getattr(args, "overwrite_cache", False):
+             os.makedirs(cache_dir, exist_ok=True)
+             self.sequence = self._preprocess(frames_dir, cache_dir, cfg, max_frame=max_frame)
+         else:
+-            with open(os.path.join(cache_dir, "frame_sequence.json"), "r") as f:
++            with open(sequence_file, "r") as f:
+                 self.sequence = json.load(f)
+         
+         n_images = len(self.sequence)
+@@ -48,7 +50,7 @@ class DatasetCustom(Dataset):
+         print(f"Finish Generating Sequence Batch, Number-of-Sequence: {len(self.seq_l_list)}")
+ 
+ 
+-    def _preprocess(self, frames_dir, cache_dir, cfg, max_frame=400):     # resize / crop frames to self.patch_shape
++    def _preprocess(self, frames_dir, cache_dir, cfg, max_frame=None):     # resize / crop frames to self.patch_shape
+ 
+         def extract_number(filename):
+             filename = filename.split('/')[-1]
+@@ -65,13 +67,17 @@ class DatasetCustom(Dataset):
+                     break
+                 rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                 rgbs_list.append(Image.fromarray(rgb_frame))
+-                if len(rgbs_list) == max_frame:
++                if max_frame is not None and len(rgbs_list) == max_frame:
+                     break
+             cap.release()
+         else:
+-            frames_list = os.listdir(frames_dir)
++            frames_list = [
++                name for name in os.listdir(frames_dir)
++                if os.path.splitext(name)[1].lower() in {".jpg", ".jpeg", ".png"}
++            ]
+             frames_list.sort(key=extract_number)
+-            assert len(frames_list) <= max_frame
++            if max_frame is not None:
++                frames_list = frames_list[:max_frame]
+             for idx, frame_fp in tqdm(enumerate(frames_list), desc="Read Frames"):
+                 rgb = Image.open(os.path.join(frames_dir, frame_fp))
+                 rgbs_list.append(rgb)
+@@ -97,4 +103,4 @@ class DatasetCustom(Dataset):
+ 
+ 
+     def __len__(self) -> int:
+-        return len(self.seq_l_list)
+\ No newline at end of file
++        return len(self.seq_l_list)
+diff --git a/egomono4d/flow/flow_predictor_gmflow.py b/egomono4d/flow/flow_predictor_gmflow.py
+index dd9c9ec..c70a070 100644
+--- a/egomono4d/flow/flow_predictor_gmflow.py
++++ b/egomono4d/flow/flow_predictor_gmflow.py
+@@ -41,7 +41,7 @@ class FlowPredictorGMFlow(FlowPredictor[FlowPredictorGMFlowCfg]):
+         checkpoint = "gmflow-scale1-mixdata-train320x576-4c3a6e9a.pth"
+         checkpoint_path = cfg.cache_dir + "/gmflow_checkpoints/" + checkpoint
+         if not os.path.exists(checkpoint_path):
+-            os.makedirs(checkpoint_path, exist_ok=True)
++            os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+             print("Downloading GMFlow checkpoint.")
+             urllib.request.urlretrieve(
+                 f"https://s3.eu-central-1.amazonaws.com/avg-projects/unimatch/pretrained/{checkpoint}",
+diff --git a/egomono4d/inference_demo.py b/egomono4d/inference_demo.py
+index 4d0afc2..cd9d9f3 100644
+--- a/egomono4d/inference_demo.py
++++ b/egomono4d/inference_demo.py
+@@ -16,7 +16,6 @@ from scipy.spatial.transform import Rotation as R
+ import os
+ from omegaconf import OmegaConf
+ from scipy.spatial import cKDTree
+-from cotracker.predictor import CoTrackerPredictor
+ from .config.common import get_typed_root_config
+ from .config.pretrain import PretrainCfg
+ from .model.model import Model
+@@ -193,11 +192,10 @@ def inference_demo(args):
+     config = OmegaConf.load(args.config)
+     cfg = get_typed_root_config(config, PretrainCfg)
+     model_fp = args.model_dir + "/egomono4d"
+-    model_fp = model_fp + "/" + os.listdir(model_fp)[0] + "/checkpoints"
+-    model_list = os.listdir(model_fp)
+-    for i in range(len(model_list)):
+-        if model_list[i] not in ['last.ckpt']:
+-            model = model_list[i]
++    model_fp = model_fp + "/" + sorted(os.listdir(model_fp))[0] + "/checkpoints"
++    model_list = sorted(os.listdir(model_fp))
++    candidates = [name for name in model_list if name != "last.ckpt"]
++    model = candidates[-1] if candidates else "last.ckpt"
+     model_fp = model_fp + "/" + model
+     cfg.model.backbone.cache_dir = cfg.base_cache_dir
+     cfg.flow.cache_dir = cfg.base_cache_dir
+@@ -207,7 +205,7 @@ def inference_demo(args):
+         cfg.preprocess.num_frames = args.windows_size
+ 
+     ############################## DataLoader #############################
+-    dataset = DatasetCustom(cfg, args)
++    dataset = DatasetCustom(cfg, args, max_frame=args.max_frames)
+     dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False)
+     print("Finish Prepare DataLoader.")
+ 
+@@ -227,25 +225,32 @@ def inference_demo(args):
+     model_wrapper.eval()
+     print("Finish Prepare Model.")
+ 
+-    ############################## Tracker & HOISeg ############################
+-    # checkpoint = "scaled_offline.pth"
+-    checkpoint = "cotracker2.pth"
+-    tracker = CoTrackerPredictor(checkpoint=cfg.base_cache_dir+"/cotracker_checkpoints/"+checkpoint)
+-    tracker = tracker.to(DEVICE)
+-    print("Finish Prepare Tracker.")
++    ############################## Output ############################
+     os.makedirs(f"{cfg.base_cache_dir}/ego_hos_cache", exist_ok=True)
+ 
+-    commit = f"result_" + args.frames_dir.split('/')[-1]
+-    result = model_inference_demo(model_wrapper, dataloader, cfg.preprocess.num_frames, args.step_overlap)
++    commit = args.output or (f"result_" + os.path.basename(args.frames_dir.rstrip('/')))
++    os.makedirs(os.path.dirname(os.path.abspath(commit)), exist_ok=True)
++    result = model_inference_demo(
++        model_wrapper,
++        dataloader,
++        cfg.preprocess.num_frames,
++        filter_noise_3d=args.filter_noise_3d,
++    )
+ 
+-    result_pkl = copy.deepcopy(result)
+-    for k in result_pkl.keys():
+-        result_pkl[k] = result_pkl[k].detach().cpu().numpy()
++    output_keys = (
++        ("depths", "intrinsics", "extrinsics", "flys", "weights")
++        if args.prior_only else tuple(result.keys())
++    )
++    result_pkl = {
++        key: result[key].detach().cpu().numpy()
++        for key in output_keys
++    }
+     pickle.dump(result_pkl, open(commit+".pkl", 'wb'))
+ 
+     ############################## Visualization ############################
+ 
+-    visualization(result, commit=commit)
++    if not args.skip_visualization:
++        visualization(result, commit=commit)
+ 
+ 
+ if __name__ == "__main__":
+@@ -256,9 +261,15 @@ if __name__ == "__main__":
+     parser.add_argument("-m", "--model_dir", type=str, default=None)
+     parser.add_argument("-f", "--frames_dir", type=str, default=None)
+     parser.add_argument("-c", "--cache_dir", type=str, default='./cache/data_custom', help="the cache dir to save the preprocess result of video frames.")
++    parser.add_argument("--output", type=str, default=None, help="output prefix without extension")
++    parser.add_argument("--max_frames", type=int, default=None, help="optional input frame limit")
++    parser.add_argument("--overwrite_cache", action="store_true")
++    parser.add_argument("--filter_noise_3d", action="store_true")
++    parser.add_argument("--prior_only", action="store_true", help="save only depth/confidence priors")
++    parser.add_argument("--skip_visualization", action="store_true")
+     args = parser.parse_args()
+     os.makedirs(args.cache_dir, exist_ok=True)
+ 
+     inference_demo(args)
+ 
+-# INFER_MODE=True python -m egomono4d.inference_demo -m cache/models/ptr_all_350k -f examples/example_epic_kitchen
+\ No newline at end of file
++# INFER_MODE=True python -m egomono4d.inference_demo -m cache/models/ptr_all_350k -f examples/example_epic_kitchen

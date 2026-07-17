@@ -1,0 +1,1104 @@
+diff --git a/dance_glb.py b/dance_glb.py
+index 14d9b54..719ec73 100644
+--- a/dance_glb.py
++++ b/dance_glb.py
+@@ -40,8 +40,8 @@ from scipy.spatial.transform import Slerp, Rotation as R
+ torch.set_float32_matmul_precision("high")
+ 
+ PROJECT_ROOT = Path(__file__).resolve().parent
+-DATA_ROOT = PROJECT_ROOT / "data"
+-RAW_ROOT = PROJECT_ROOT / "_raw_data"
++DATA_ROOT = Path(os.environ.get("MONOFUSION_DATA_ROOT", PROJECT_ROOT / "data")).resolve()
++RAW_ROOT = Path(os.environ.get("MONOFUSION_RAW_ROOT", PROJECT_ROOT / "_raw_data")).resolve()
+ 
+ 
+ def _infer_raw_scene_dir(seq_name: str) -> Path:
+@@ -104,10 +104,12 @@ class TrainBikeConfig:
+     num_bg: int = 40_000
+     num_motion_bases: int = 27
+     num_epochs: int = 500
++    init_iters: int = 400
+     port: int | None = None
+     vis_debug: bool = False 
+     batch_size: int = 8
+     num_dl_workers: int = 4
++    save_previews: bool = False
+     validate_every: int = 100
+     save_videos_every: int = 100
+     ignore_cam_mask: int = 0
+@@ -233,7 +235,7 @@ def main(cfgs: List[TrainConfig]):
+             train_dataset,
+             batch_size=cfg.batch_size,
+             num_workers=cfg.num_dl_workers,
+-            persistent_workers=True,
++            persistent_workers=cfg.num_dl_workers > 0,
+             collate_fn=BaseDataset.train_collate_fn,
+         )
+         
+@@ -260,7 +262,7 @@ def main(cfgs: List[TrainConfig]):
+             syn_dataset,
+             batch_size=cfg.batch_size,
+             num_workers=cfg.num_dl_workers,
+-            persistent_workers=True,
++            persistent_workers=cfg.num_dl_workers > 0,
+             collate_fn=BaseDataset.train_collate_fn_sync,
+         )
+     
+@@ -298,25 +300,15 @@ def main(cfgs: List[TrainConfig]):
+             save_dir=os.path.join(cfgs[0].work_dir, f'cam_{i+1}'),
+         )
+         for i, (view, val_img_dataset) in enumerate(zip(train_video_views, val_img_datases))
+-    ]
++    ] if cfgs[0].save_previews else []
+     import json
+-    try: 
++    try:
+         md = json.load(open(cfg.test_w2cs, 'r'))
+-        c2ws = []
+-        for c in range(1, 6):
+-          if c==5:
+-              c=1
+-          k, w2c =  md['k'][0][c], np.linalg.inv(md['w2c'][0][c])
+-          c2ws.append(w2c)
+-        all_interpolated_c2ws = []
+-        all_interpolated_c2ws_ = []
+-        for i in range(len(c2ws) - 1):
+-            c2w1 = c2ws[i]
+-            c2w2 = c2ws[i + 1]
+-            interpolated = interpolate_cameras(c2w1, c2w2, alpha=0.5)
+-            all_interpolated_c2ws.extend(interpolated)
+-            all_interpolated_c2ws_.extend(noisy_camera(c2w1))
+-    except:
++        all_interpolated_c2ws = [
++            np.linalg.inv(np.asarray(md['w2c'][0][slot]))
++            for slot in range(len(validators))
++        ]
++    except Exception:
+         md = json.load(open(cfg.test_w2cs.replace('raw_data/', 'Processing_'), 'r'))
+         c2ws = []
+         cam_ids = [3, 21, 23, 25]
+@@ -386,12 +378,13 @@ def main(cfgs: List[TrainConfig]):
+             pbar.set_description(f"Loss: {loss:.6f}")
+ 
+             
+-        if ((epoch) % cfgs[0].save_videos_every == 0) or (
++        if validators and (((epoch) % cfgs[0].save_videos_every == 0) or (
+             epoch == cfgs[0].num_epochs - 1
+-        ):
++        )):
+             for iiidx, validator in enumerate(validators):
+                 validator.save_int_videos(epoch, all_interpolated_c2ws[iiidx])
+                 validator.save_train_videos_images(epoch)
++    trainer.save_checkpoint(ckpt_path)
+ 
+ def initialize_and_checkpoint_model(
+     cfg: TrainConfig,
+@@ -426,7 +419,10 @@ def initialize_and_checkpoint_model(
+         Ks_fuse.append(Ks)
+         w2cs_fuse.append(w2cs)
+ 
+-    run_initial_optim(fg_params, motion_bases, tracks_3d, Ks, w2cs, num_iters=1122)
++    run_initial_optim(
++        fg_params, motion_bases, tracks_3d, Ks, w2cs,
++        num_iters=cfg.init_iters,
++    )
+ 
+     Ks_fuse = torch.cat(Ks_fuse, dim=0)  # Flatten [N, Ks] to [N * Ks]
+     w2cs_fuse = torch.cat(w2cs_fuse, dim=0)  # Flatten w2cs similarly
+@@ -434,7 +430,7 @@ def initialize_and_checkpoint_model(
+         server = get_server(port=cfg.port)
+         vis_init_params(server, fg_params, motion_bases)
+ 
+-    model = SceneModel(Ks, w2cs, fg_params, motion_bases, bg_params)
++    model = SceneModel(Ks_fuse, w2cs_fuse, fg_params, motion_bases, bg_params)
+ 
+     guru.info(f"Saving initialization to {ckpt_path}")
+     os.makedirs(os.path.dirname(ckpt_path), exist_ok=True)
+@@ -531,7 +527,7 @@ def init_model_from_unified_tracks(
+         print(combined_bg_points.shape,combined_bg_sizes.shape)
+ 
+ 
+-        densify=True
++        densify=False
+         if densify:
+           N = 7
+           noise_std = 0.007  
+@@ -571,7 +567,12 @@ if __name__ == "__main__":
+         "--seq_name", type=str, default="complete"
+     )
+     parser.add_argument(
+-        "--train_indices", type=int, nargs='+', default=[0, 1, 2, 3], help="List of training indices"
++        "--camera_slots", type=int, nargs='+', default=[1, 2, 3, 4, 0],
++        help="Dy_train_meta camera slots; default is four Exo plus moving Ego",
++    )
++    parser.add_argument(
++        "--train_indices", type=int, nargs='+', default=None,
++        help="Optional indices into camera_slots; defaults to every view",
+     )
+ 
+     parser.add_argument(
+@@ -581,10 +582,20 @@ if __name__ == "__main__":
+     parser.add_argument(
+         "--depth_type", type=str, default="monst3r+dust3r"
+     )
++    parser.add_argument("--frame_stride", type=int, default=3)
++    parser.add_argument("--num_epochs", type=int, default=150)
++    parser.add_argument("--init_iters", type=int, default=400)
++    parser.add_argument("--num_fg_per_view", type=int, default=12000)
++    parser.add_argument("--num_bg_per_view", type=int, default=18000)
++    parser.add_argument("--num_motion_bases", type=int, default=28)
++    parser.add_argument("--batch_size", type=int, default=2)
++    parser.add_argument("--num_workers", type=int, default=2)
++    parser.add_argument("--save_previews", action="store_true")
+ 
+     args, remaining_args = parser.parse_known_args()
+ 
+-    train_indices = args.train_indices
++    camera_slots = args.camera_slots
++    train_indices = args.train_indices or list(range(len(camera_slots)))
+     seq_name = args.seq_name
+     depth_type = args.depth_type
+ 
+@@ -593,13 +604,8 @@ if __name__ == "__main__":
+     
+     work_dir = f'./results{seq_name}/{args.exp}/'
+     wandb.init(name=work_dir.split('/')[-1])
+-    def find_missing_number(nums):
+-        full_set = {0, 1, 2, 3}
+-        missing_number = full_set - set(nums)
+-        return missing_number.pop() if missing_number else None
+-
+-    if len(train_indices) != 4:
+-      work_dir += f'roll_out_cam_{find_missing_number(train_indices)}'
++    if any(index < 0 or index >= len(camera_slots) for index in train_indices):
++      raise ValueError(f"train_indices must index camera_slots={camera_slots}")
+     
+     import tyro
+     data_root = str(DATA_ROOT.resolve())
+@@ -610,21 +616,16 @@ if __name__ == "__main__":
+         guru.warning(str(exc))
+         raw_meta_path = ""
+ 
+-    cam_dict = {
+-      '1':1,
+-      '2':2,
+-      '3':3,
+-      '4':4,
+-    }
+     configs = [
+         TrainBikeConfig(
+             work_dir=work_dir,
+             data=CustomDataConfig(
+-                seq_name=f"{category}_undist_cam{cam_dict[str(i+1)]:02d}",
++                seq_name=f"{category}_undist_cam{slot:02d}",
+                 root_dir=data_root,
+                 video_name=seq_name,
+                 depth_type=depth_type,
+-                super_fast=False
++                super_fast=False,
++                frame_stride=args.frame_stride,
+             ),
+             # Pass the unknown arguments to tyro.cli
+             lr=tyro.cli(SceneLRConfig, args=remaining_args),
+@@ -632,8 +633,16 @@ if __name__ == "__main__":
+             optim=tyro.cli(OptimizerConfig, args=remaining_args),
+             train_indices=train_indices,
+             test_w2cs=raw_meta_path,
+-            seq_name=seq_name
++            seq_name=seq_name,
++            num_epochs=args.num_epochs,
++            init_iters=args.init_iters,
++            num_fg=args.num_fg_per_view,
++            num_bg=args.num_bg_per_view,
++            num_motion_bases=args.num_motion_bases,
++            batch_size=args.batch_size,
++            num_dl_workers=args.num_workers,
++            save_previews=args.save_previews,
+         )
+-        for i in range(4)
++        for slot in camera_slots
+     ]           
+     main(configs)
+diff --git a/flow3d/data/casual_dataset.py b/flow3d/data/casual_dataset.py
+index bdaf390..a85d8e9 100644
+--- a/flow3d/data/casual_dataset.py
++++ b/flow3d/data/casual_dataset.py
+@@ -75,6 +75,7 @@ class CustomDataConfig:
+     load_from_cache: bool = False
+     video_name: str = ''
+     super_fast: bool = False
++    frame_stride: int = 3
+ 
+ 
+ 
+@@ -97,6 +98,7 @@ class CasualDataset(BaseDataset):
+         load_from_cache: bool = False,
+         video_name: str = '_bike',
+         super_fast: bool=False,
++        frame_stride: int = 3,
+         **_,
+     ):
+         super().__init__()
+@@ -209,7 +211,9 @@ class CasualDataset(BaseDataset):
+         print(self.min_, self.max_)
+         self.glb_first_indx = self.min_ #self.hard_indx_dict[self.video_name][0]
+         self.glb_last_indx = self.max_ #self.hard_indx_dict[self.video_name][1]
+-        self.glb_step = 3 #self.hard_indx_dict[self.video_name][2]
++        if frame_stride < 1:
++            raise ValueError("frame_stride must be positive")
++        self.glb_step = int(frame_stride)
+ 
+         frame_names = [p.stem for p in image_files]
+         if super_fast:
+@@ -356,20 +360,28 @@ class CasualDataset(BaseDataset):
+         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+             assert os.path.exists(path), f"Camera file {path} does not exist."
+             md = json.load(open(path, 'r'))
+-            c2ws = []
++            w2cs, intrinsics = [], []
+             # print(md['hw'].shape)
+             print(np.array(md['k']).shape)
+             print(np.array(md['w2c']).shape)
+ 
+-            #for c in range(4, 5):
+-            c = int(self.seq_name[-1])
+-            #for t in range(self.glb_first_indx, self.glb_last_indx, self.glb_step):
+-            for t in range(0, 300, 3):
++            try:
++              c = int(self.seq_name.rsplit("cam", 1)[1])
++            except (IndexError, ValueError) as exc:
++              raise ValueError(f"sequence name must end in camXX: {self.seq_name}") from exc
++            if c < 0 or c >= len(md["hw"]):
++              raise IndexError(f"camera slot {c} is absent from {path}")
++
++            for frame_name in self.frame_names:
++              frame_id = int(frame_name)
+               h, w = md['hw'][c]
+-              k, w2c =  md['k'][t][c], np.linalg.inv(md['w2c'][t][c])
++              k = np.asarray(md['k'][frame_id][c], dtype=np.float64)
++              # The upstream metadata key is historically named w2c, although
++              # it stores camera-to-world matrices and is inverted here.
++              w2c = np.linalg.inv(np.asarray(md['w2c'][frame_id][c], dtype=np.float64))
+               if noise:
+                 R = w2c[:3, :3]
+-                t = w2c[:3, 3]
++                translation = w2c[:3, 3]
+ 
+                 # Define the maximum deviation in degrees and convert to radians
+                 max_deviation_deg = 5
+@@ -406,25 +418,23 @@ class CasualDataset(BaseDataset):
+                 # Construct the new w2c matrix with the noisy rotation and original translation
+                 w2c_new = np.eye(4)
+                 w2c_new[:3, :3] = R_new
+-                w2c_new[:3, 3] = t
++                w2c_new[:3, 3] = translation
+ 
+                 # Update w2c with the new matrix
+                 w2c = w2c_new
+ 
+-              c2ws.append(w2c[None, ...])
+-
+-            traj_c2w = np.concatenate(c2ws)
+-            sy, sx = H / h, W / w
+-            fx, fy, cx, cy = k[0][0],  k[1][1], k[0][2], k[1][2], # (4,)
+-
+-            K = np.array([[fx * sx, 0, cx * sx], [0, fy * sy, cy * sy], [0, 0, 1]])  # (3, 3)
+-            Ks = np.tile(K[None, ...], (len(traj_c2w), 1, 1))  # (N, 3, 3)
++              sy, sx = H / h, W / w
++              scaled_k = k.copy()
++              scaled_k[0] *= sx
++              scaled_k[1] *= sy
++              w2cs.append(w2c)
++              intrinsics.append(scaled_k)
+ 
+ 
+             kf_tstamps=None
+             return (
+-                torch.from_numpy(traj_c2w).float(),
+-                torch.from_numpy(Ks).float(),
++                torch.from_numpy(np.stack(w2cs)).float(),
++                torch.from_numpy(np.stack(intrinsics)).float(),
+                 kf_tstamps,
+             )
+         
+@@ -433,7 +443,8 @@ class CasualDataset(BaseDataset):
+             img = self.get_image(0)
+             H, W = img.shape[:2]
+             
+-            path = f'_raw_data/{self.video_name[1:]}/trajectory/Dy_train_meta.json'
++            raw_root = Path(os.environ.get("MONOFUSION_RAW_ROOT", "_raw_data"))
++            path = str(raw_root / self.video_name.lstrip("_") / "trajectory" / "Dy_train_meta.json")
+             if self.debug:
+               w2cs, Ks, tstamps = load_cameras(
+                   f"{root_dir}/{camera_type}/{seq_name}.npy", H, W
+@@ -456,8 +467,10 @@ class CasualDataset(BaseDataset):
+         ), f"{len(frame_names)}, {len(w2cs)}, {len(Ks)}"
+ 
+ 
+-        self.w2cs = w2cs[start:end]
+-        self.Ks = Ks[start:end]
++        # load_known_cameras already follows the selected self.frame_names;
++        # slicing a second time breaks non-zero starts and strided sequences.
++        self.w2cs = w2cs
++        self.Ks = Ks
+         if tstamps is None:
+           self._keyframe_idcs=None
+         else:
+@@ -580,7 +593,7 @@ class CasualDataset(BaseDataset):
+             point_normals = normal_from_depth_image(depth, K, w2c)[bool_mask]
+             point_colors = img[bool_mask]
+             point_feats = feat[bool_mask]
+-            point_sizes = depth[bool_mask] / ((K[0][0] + K[0][1])/2)
++            point_sizes = depth[bool_mask] / ((K[0, 0] + K[1, 1]) / 2)
+ 
+ 
+             num_sel = max(len(points) // down_rate, min_per_frame)
+@@ -630,8 +643,9 @@ class CasualDataset(BaseDataset):
+         fg_masks = fg_masks.bool()
+         final_masks = (fg_masks & depths_valid_mask).numpy()#.float()
+         r = 2
+-        final_masks = cv2.erode(
+-            final_masks.astype(np.uint8), np.ones((r, r), np.uint8), iterations=1
++        kernel = np.ones((r, r), np.uint8)
++        final_masks = np.stack(
++            [cv2.erode(mask.astype(np.uint8), kernel, iterations=1) for mask in final_masks]
+         )
+         final_masks = torch.from_numpy(final_masks).float()
+ 
+@@ -802,12 +816,14 @@ class CasualDataset(BaseDataset):
+         #  load_da2_depth load_duster_depth load_org_depth
+         if self.depth_type == 'modest':
+            depth = self.load_modest_depth(index)
+-        elif self.depth_type == 'moge':
++        elif self.depth_type in {'moge', 'aligned_moge_depth', 'aligned_moge'}:
+            depth = self.load_moge_depth(index)
+         elif self.depth_type == 'algo':
+            depth = self.load_algo_depth(index)
+ 
+         #  depth = self.load_panoptic_gt(index)
++        else:
++           raise ValueError(f"Unsupported depth_type: {self.depth_type}")
+         return depth
+ 
+     def load_moge_depth(self, index) -> torch.Tensor:
+diff --git a/flow3d/init_utils.py b/flow3d/init_utils.py
+index 0b94325..b38ceee 100644
+--- a/flow3d/init_utils.py
++++ b/flow3d/init_utils.py
+@@ -9,7 +9,12 @@ import cv2
+ import roma
+ import torch
+ import torch.nn.functional as F
+-from cuml import HDBSCAN, KMeans
++try:
++    from cuml import HDBSCAN, KMeans
++    _GPU_CLUSTERING = True
++except ImportError:
++    from sklearn.cluster import HDBSCAN, KMeans
++    _GPU_CLUSTERING = False
+ from loguru import logger as guru
+ from matplotlib.pyplot import get_cmap
+ from tqdm import tqdm
+@@ -77,7 +82,7 @@ def init_fg_from_tracks_3d(
+     num_fg = tracks_3d.xyz.shape[0]
+ 
+ 
+-    colors = torch.logit(tracks_3d.colors)
++    colors = torch.logit(tracks_3d.colors.clamp(1e-4, 1.0 - 1e-4))
+ 
+     feats = (tracks_3d.feats)
+ 
+@@ -119,7 +124,7 @@ def init_bg(
+     bg_scene_scale = torch.mean(bg_max_scale).item()
+ 
+ 
+-    bkdg_colors = torch.logit(points.colors)
++    bkdg_colors = torch.logit(points.colors.clamp(1e-4, 1.0 - 1e-4))
+     bkdg_feats = (points.feats)
+     dists, _ = knn(points.xyz, 3)
+     dists = torch.from_numpy(dists)
+@@ -853,6 +858,8 @@ def sample_initial_bases_centers(
+           model = KMeans(n_clusters=num_bases)
+       else:
+           model = HDBSCAN(min_cluster_size=20, max_cluster_size=num_tracks // 4)
++      if not _GPU_CLUSTERING:
++          vel_dirs = cp.asnumpy(vel_dirs)
+       model.fit(vel_dirs)
+       labels = model.labels_
+ 
+@@ -964,4 +971,4 @@ def init_fg_from_known_pc(
+     # Initialize gaussian opacities.
+     opacities = torch.logit(torch.full((num_fg,), 0.7))
+     gaussians = GaussianParams(means, quats, scales, colors, opacities, motion_coefs)
+-    return gaussians
+\ No newline at end of file
++    return gaussians
+diff --git a/flow3d/trainer.py b/flow3d/trainer.py
+index 22b982a..103a346 100644
+--- a/flow3d/trainer.py
++++ b/flow3d/trainer.py
+@@ -873,8 +873,19 @@ class Trainer:
+ 
+         # (B * N).
+         w_interval = torch.exp(-2 * frame_intervals / num_frames)
+-        # w_track_loss = min(1, (self.max_steps - self.global_step) / 6000)
+-        track_weights = confidences[..., None] * w_interval
++        # Expand each (batch, target-time) weight over that sample's tracked
++        # pixels.  The upstream broadcast formed a P×(B*N) matrix instead of
++        # one weight per flattened correspondence.
++        interval_per_track = torch.cat(
++            [
++                w_interval[i * N : (i + 1) * N, None]
++                .expand(-1, target_confidences[i].shape[1])
++                .reshape(-1)
++                for i in range(B)
++            ],
++            dim=0,
++        )
++        track_weights = confidences * interval_per_track
+ 
+         # (B, H, W).
+         masks_flatten = torch.zeros_like(masks)
+@@ -891,7 +902,7 @@ class Trainer:
+         track_2d_loss = masked_l1_loss(
+             pred_tracks_2d[masks_flatten][visibles],
+             tracks_2d[visibles],
+-            mask=track_weights[visibles],
++            mask=track_weights[visibles, None],
+             quantile=0.98,
+         ) / max(H, W)
+         loss += track_2d_loss * self.losses_cfg.w_track
+@@ -927,7 +938,7 @@ class Trainer:
+         mapped_depth_loss = masked_l1_loss(
+             1 / (mapped_depth[masks_flatten][visibles] + 1e-5),
+             1 / (mapped_depth_gt[visibles, None] + 1e-5),
+-            track_weights[visibles],
++            track_weights[visibles, None],
+         )
+ 
+         loss += mapped_depth_loss * self.losses_cfg.w_depth_const
+@@ -1376,4 +1387,4 @@ def reset_in_optim(optimizer, new_params: list):
+         optimizer.state[p_new] = param_state
+         optimizer.param_groups[i]["params"] = [p_new]
+         del old_params
+-        torch.cuda.empty_cache()
+\ No newline at end of file
++        torch.cuda.empty_cache()
+diff --git a/flow3d/vis/utils.py b/flow3d/vis/utils.py
+index 8fd65f3..e849053 100644
+--- a/flow3d/vis/utils.py
++++ b/flow3d/vis/utils.py
+@@ -4,7 +4,10 @@ from typing import cast
+ import cv2
+ import numpy as np
+ 
+-import nvdiffrast.torch as dr
++try:
++    import nvdiffrast.torch as dr
++except ImportError:
++    dr = None
+ import torch
+ import torch.nn.functional as F
+ from matplotlib import colormaps
+@@ -239,6 +242,11 @@ def draw_tracks_2d_th(
+     track_line_width: int = 7,
+     cmap_name: str = "gist_rainbow",
+ ):
++    if dr is None:
++        raise RuntimeError(
++            "draw_tracks_2d_th requires nvdiffrast; the MonoFusion training "
++            "and Gaussian renderer do not require this optional visualizer."
++        )
+     cmap = colormaps.get_cmap(cmap_name)
+     CTX = dr.RasterizeCudaContext()
+ 
+diff --git a/preproc/compute_aligned_moge_depth.py b/preproc/compute_aligned_moge_depth.py
+index 01aa8d2..44cbc8a 100644
+--- a/preproc/compute_aligned_moge_depth.py
++++ b/preproc/compute_aligned_moge_depth.py
+@@ -10,6 +10,7 @@ from typing import Any
+ 
+ import numpy as np
+ import tyro
++import cv2
+ from PIL import Image
+ from tqdm import tqdm
+ 
+@@ -54,6 +55,8 @@ class AlignMoGEConfig:
+     mask_root: Path = _DEFAULT_DATA_ROOT / "sam_v2_dyn_mask"
+     image_root: Path = _DEFAULT_DATA_ROOT / "images"
+     output_root: Path = _DEFAULT_DATA_ROOT / "aligned_moge_depth"
++    ego_prior_root: Path | None = None
++    ego_confidence_threshold: float = 0.2
+     raw_root: Path = _DEFAULT_RAW_ROOT
+     min_valid_pixels: int = 500
+     epsilon: float = 1e-6
+@@ -89,10 +92,28 @@ def _camera_uid(cam_name: str) -> str:
+     return f"cam{match.group(1)}"
+ 
+ 
+-def _load_calibrations(raw_root: Path, seq_key: str) -> dict[str, dict[str, float]]:
++def _load_calibrations(raw_root: Path, seq_key: str) -> dict[str, dict[str, Any]]:
+     csv_path = raw_root / seq_key / "trajectory" / "gopro_calibs.csv"
+     if not csv_path.exists():
+-        raise FileNotFoundError(f"Missing calibration file at {csv_path}")
++        metadata_path = raw_root / seq_key / "trajectory" / "Dy_train_meta.json"
++        if not metadata_path.exists():
++            raise FileNotFoundError(
++                f"Missing both calibration sources: {csv_path} and {metadata_path}"
++            )
++        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
++        calibrations: dict[str, dict[str, Any]] = {}
++        for cam, (height, width) in enumerate(metadata["hw"]):
++            intrinsics = np.asarray(metadata["k"][0][cam], dtype=np.float64)
++            calibrations[f"cam{cam:02d}"] = {
++                "image_width": float(width),
++                "image_height": float(height),
++                "intrinsics_0": float(intrinsics[0, 0]),
++                "intrinsics_1": float(intrinsics[1, 1]),
++                "intrinsics_2": float(intrinsics[0, 2]),
++                "intrinsics_3": float(intrinsics[1, 2]),
++                "c2w_matrix": metadata["w2c"][0][cam],
++            }
++        return calibrations
+     calibrations: dict[str, dict[str, float]] = {}
+     with csv_path.open("r", encoding="utf-8") as f:
+         reader = csv.DictReader(f)
+@@ -138,7 +159,9 @@ def _build_intrinsics(cal: dict[str, float], width: int, height: int) -> np.ndar
+     )
+ 
+ 
+-def _build_extrinsics(cal: dict[str, float]) -> np.ndarray:
++def _build_extrinsics(cal: dict[str, Any]) -> np.ndarray:
++    if "c2w_matrix" in cal:
++        return np.asarray(cal["c2w_matrix"], dtype=np.float32)
+     rotation = _quaternion_to_rotation_matrix(
+         cal.get("qw_world_cam", 1.0),
+         cal.get("qx_world_cam", 0.0),
+@@ -195,12 +218,19 @@ def run(cfg: AlignMoGEConfig) -> None:
+     raw_moge_root = cfg.raw_moge_root.resolve()
+     dust_root = cfg.dust3r_root.resolve()
+     output_root = cfg.output_root.resolve()
++    ego_prior_root = cfg.ego_prior_root.resolve() if cfg.ego_prior_root is not None else None
+     raw_root = cfg.raw_root.resolve()
+ 
+     seq_root = output_root / seq_key
+     seq_root.mkdir(parents=True, exist_ok=True)
+ 
+     calibrations = _load_calibrations(raw_root, seq_key)
++    camera_metadata_path = raw_root / seq_key / "trajectory" / "Dy_train_meta.json"
++    camera_metadata = (
++        json.loads(camera_metadata_path.read_text(encoding="utf-8"))
++        if camera_metadata_path.exists()
++        else None
++    )
+ 
+     camera_names = sorted({path.name for path in image_root.glob(f"{target_name}_undist_cam*") if path.is_dir()})
+     if not camera_names:
+@@ -216,6 +246,15 @@ def run(cfg: AlignMoGEConfig) -> None:
+ 
+     for cam_name in camera_names:
+         raw_depth_dir = raw_moge_root / cam_name / "depth"
++        prior_confidence_dir = None
++        depth_source = "MoGE"
++        if ego_prior_root is not None:
++            candidate_depth = ego_prior_root / cam_name / "depth"
++            candidate_confidence = ego_prior_root / cam_name / "confidence"
++            if candidate_depth.exists() and candidate_confidence.exists():
++                raw_depth_dir = candidate_depth
++                prior_confidence_dir = candidate_confidence
++                depth_source = "EgoMono4D"
+ 
+         dust_cam_root = dust_seq_root / cam_name
+         if not dust_cam_root.exists():
+@@ -266,6 +305,8 @@ def run(cfg: AlignMoGEConfig) -> None:
+ 
+         camera_outputs[cam_name] = {
+             "raw_depth": raw_depth_dir,
++            "prior_confidence": prior_confidence_dir,
++            "depth_source": depth_source,
+             "dust_depth": dust_depth_dir,
+             "dust_conf": dust_conf_dir,
+             "mask": mask_dir,
+@@ -299,25 +340,54 @@ def run(cfg: AlignMoGEConfig) -> None:
+             raw_depth_path = info["raw_depth"] / f"{frame_name}.npy"
+             conf_path = info["dust_conf"] / f"{frame_name}.npy"
+             mask_path = info["mask"] / f"dyn_mask_{frame_name}.npz"
++            prior_confidence_path = (
++                None if info["prior_confidence"] is None
++                else info["prior_confidence"] / f"{frame_name}.npy"
++            )
+ 
+             if not dust_depth_path.exists() or not raw_depth_path.exists() or not conf_path.exists() or not mask_path.exists():
+                 continue
++            if prior_confidence_path is not None and not prior_confidence_path.exists():
++                continue
+ 
+             dust_depth = np.load(dust_depth_path)
+             raw_depth = np.load(raw_depth_path)
+             confidence_map = np.load(conf_path)
+             fg_mask = _load_npz_mask(mask_path)
++            prior_confidence = (
++                None if prior_confidence_path is None else np.load(prior_confidence_path)
++            )
+ 
+             if dust_depth.shape != raw_depth.shape:
+                 if raw_depth.size == 0:
+                     continue
+-                raw_depth = np.resize(raw_depth, dust_depth.shape)
++                raw_depth = cv2.resize(
++                    raw_depth.astype(np.float32),
++                    (dust_depth.shape[1], dust_depth.shape[0]),
++                    interpolation=cv2.INTER_LINEAR,
++                )
+             if confidence_map.shape != dust_depth.shape:
+-                confidence_map = np.resize(confidence_map, dust_depth.shape)
++                confidence_map = cv2.resize(
++                    confidence_map.astype(np.float32),
++                    (dust_depth.shape[1], dust_depth.shape[0]),
++                    interpolation=cv2.INTER_LINEAR,
++                )
+             if fg_mask.shape != dust_depth.shape:
+-                fg_mask = np.resize(fg_mask, dust_depth.shape)
++                fg_mask = cv2.resize(
++                    fg_mask.astype(np.uint8),
++                    (dust_depth.shape[1], dust_depth.shape[0]),
++                    interpolation=cv2.INTER_NEAREST,
++                ).astype(bool)
++            if prior_confidence is not None and prior_confidence.shape != dust_depth.shape:
++                prior_confidence = cv2.resize(
++                    prior_confidence.astype(np.float32),
++                    (dust_depth.shape[1], dust_depth.shape[0]),
++                    interpolation=cv2.INTER_LINEAR,
++                )
+ 
+             valid_mask = (dust_depth > 0) & (raw_depth > 0) & (~fg_mask) & (confidence_map > 0)
++            if prior_confidence is not None:
++                valid_mask &= prior_confidence >= cfg.ego_confidence_threshold
+             valid_pixels = int(np.count_nonzero(valid_mask))
+ 
+             fallback = False
+@@ -337,6 +407,8 @@ def run(cfg: AlignMoGEConfig) -> None:
+ 
+             aligned_depth = raw_depth * scale
+             aligned_depth[raw_depth <= 0] = 0.0
++            if prior_confidence is not None:
++                aligned_depth[prior_confidence < cfg.ego_confidence_threshold] = 0.0
+ 
+             positive = aligned_depth > 0
+             if np.any(positive):
+@@ -355,6 +427,7 @@ def run(cfg: AlignMoGEConfig) -> None:
+                 "scale": scale,
+                 "valid_pixels": valid_pixels,
+                 "fallback": fallback,
++                "depth_source": info["depth_source"],
+             }
+             if fallback:
+                 camera_stats[cam_name]["fallbacks"] = int(camera_stats[cam_name]["fallbacks"]) + 1
+@@ -364,8 +437,23 @@ def run(cfg: AlignMoGEConfig) -> None:
+                 if cam_uid not in calibrations:
+                     continue
+                 cal = calibrations[cam_uid]
+-                intr = _build_intrinsics(cal, aligned_depth.shape[1], aligned_depth.shape[0])
+-                extr = _build_extrinsics(cal)
++                if camera_metadata is not None:
++                    cam_idx = int(cam_uid.removeprefix("cam"))
++                    frame_idx = int(frame_name)
++                    intr = np.asarray(
++                        camera_metadata["k"][frame_idx][cam_idx], dtype=np.float32
++                    ).copy()
++                    source_h, source_w = camera_metadata["hw"][cam_idx]
++                    intr[0] *= aligned_depth.shape[1] / source_w
++                    intr[1] *= aligned_depth.shape[0] / source_h
++                    extr = np.asarray(
++                        camera_metadata["w2c"][frame_idx][cam_idx], dtype=np.float32
++                    )
++                else:
++                    intr = _build_intrinsics(
++                        cal, aligned_depth.shape[1], aligned_depth.shape[0]
++                    )
++                    extr = _build_extrinsics(cal)
+                 image_path = _resolve_image_path(info["image"], frame_name)
+                 if image_path is None:
+                     continue
+@@ -405,6 +493,11 @@ def run(cfg: AlignMoGEConfig) -> None:
+             "total_frames": len(frames),
+             "new_writes": int(stats["writes"]),
+             "fallback_scales": int(stats["fallbacks"]),
++            "depth_source": camera_outputs[cam_name]["depth_source"],
++            "ego_confidence_threshold": (
++                cfg.ego_confidence_threshold
++                if camera_outputs[cam_name]["prior_confidence"] is not None else None
++            ),
+             "scales": stats["scales"],
+         }
+         _save_metadata(metadata_path, metadata)
+diff --git a/preproc/compute_dinofeatures.py b/preproc/compute_dinofeatures.py
+index 35db584..ad1bdaf 100644
+--- a/preproc/compute_dinofeatures.py
++++ b/preproc/compute_dinofeatures.py
+@@ -230,19 +230,9 @@ def _generate_crop_boxes(
+     """Return multi-scale crop boxes covering an image."""
+ 
+     im_h, im_w = im_size
+-    short_side = min(im_h, im_w)
+-    half_w = im_w / 2.0
+-    half_h = im_h / 2.0
+-    half_short = short_side / 2.0
+-
+-    boxes: list[tuple[int, int, int, int]] = [
+-        (
+-            int(half_w - half_short),
+-            int(half_h - half_short),
+-            int(half_w + half_short),
+-            int(half_h + half_short),
+-        )
+-    ]
++    # The base crop must cover the full 16:9 frame.  The upstream centered
++    # square discarded both sides of every Exo image.
++    boxes: list[tuple[int, int, int, int]] = [(0, 0, im_w, im_h)]
+ 
+     def crop_length(orig_len: int, n_crops: int, overlap: int) -> int:
+         return int(math.ceil((overlap * (n_crops - 1) + orig_len) / n_crops))
+@@ -294,10 +284,7 @@ def _postprocess_crop(
+     scaled_hw: tuple[int, int],
+     model_input: int,
+ ) -> torch.Tensor:
+-    feats = F.interpolate(feats, size=(model_input, model_input), mode="bilinear", align_corners=False)
+-    feats = feats[:, :, : resized_hw[0], : resized_hw[1]]
+-    feats = F.interpolate(feats, size=scaled_hw, mode="bilinear", align_corners=False)
+-    return feats
++    return F.interpolate(feats, size=scaled_hw, mode="bilinear", align_corners=False)
+ 
+ 
+ def _predict_tokens(
+@@ -400,8 +387,10 @@ class DinoFeatureExtractor:
+         self.model.eval()
+         self.transform = transforms.Compose(
+             [
+-                transforms.Resize(self.model_input_size, interpolation=transforms.InterpolationMode.BICUBIC),
+-                transforms.CenterCrop(self.model_input_size),
++                transforms.Resize(
++                    (self.model_input_size, self.model_input_size),
++                    interpolation=transforms.InterpolationMode.BICUBIC,
++                ),
+                 transforms.ToTensor(),
+                 transforms.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+             ]
+diff --git a/preproc/compute_raw_moge_depth.py b/preproc/compute_raw_moge_depth.py
+index e224f71..7a0930c 100644
+--- a/preproc/compute_raw_moge_depth.py
++++ b/preproc/compute_raw_moge_depth.py
+@@ -36,7 +36,7 @@ _DEFAULT_RAW_ROOT = (
+ class RawMoGEDepthConfig:
+     seq_name: str
+     target_name: str | None = None
+-    camera_ids: Sequence[int] = (1, 2, 3, 4)
++    camera_ids: Sequence[int] = (0, 1, 2, 3, 4)
+     image_root: Path = _DEFAULT_IMAGE_ROOT
+     output_root: Path = _DEFAULT_OUTPUT_ROOT
+     raw_root: Path = _DEFAULT_RAW_ROOT
+@@ -112,7 +112,25 @@ def _camera_uid_from_dirname(name: str) -> str:
+ def _load_calibrations(raw_root: Path, seq_key: str) -> tuple[dict[str, dict[str, float | str]], Path]:
+     csv_path = raw_root / seq_key / "trajectory" / "gopro_calibs.csv"
+     if not csv_path.exists():
+-        raise FileNotFoundError(f"Missing calibration file at {csv_path}")
++        metadata_path = raw_root / seq_key / "trajectory" / "Dy_train_meta.json"
++        if not metadata_path.exists():
++            raise FileNotFoundError(
++                f"Missing both calibration sources: {csv_path} and {metadata_path}"
++            )
++        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
++        calibrations: dict[str, dict[str, float | str]] = {}
++        for cam, (height, width) in enumerate(metadata["hw"]):
++            intrinsics = np.asarray(metadata["k"][0][cam], dtype=np.float64)
++            calibrations[f"cam{cam:02d}"] = {
++                "cam_uid": f"cam{cam:02d}",
++                "image_width": float(width),
++                "image_height": float(height),
++                "intrinsics_0": float(intrinsics[0, 0]),
++                "intrinsics_1": float(intrinsics[1, 1]),
++                "intrinsics_2": float(intrinsics[0, 2]),
++                "intrinsics_3": float(intrinsics[1, 2]),
++            }
++        return calibrations, metadata_path
+ 
+     calibrations: dict[str, dict[str, float | str]] = {}
+     with csv_path.open("r", encoding="utf-8") as f:
+diff --git a/preproc/compute_tracks_torch.py b/preproc/compute_tracks_torch.py
+index c438576..f4ab7df 100644
+--- a/preproc/compute_tracks_torch.py
++++ b/preproc/compute_tracks_torch.py
+@@ -12,8 +12,7 @@ from tapnet_torch import tapir_model, transforms
+ from tqdm import tqdm
+ 
+ 
+-def read_video(folder_path):
+-    frame_paths = sorted(glob.glob(os.path.join(folder_path, "*")))
++def read_video(frame_paths):
+     video = np.stack([imageio.imread(frame_path) for frame_path in frame_paths])
+     print(f"{video.shape=} {video.dtype=} {video.min()=} {video.max()=}")
+     video = media._VideoArray(video)
+@@ -56,10 +55,13 @@ def _resolve_mask_dir(mask_dir: str, image_dir: str) -> Path:
+     )
+ 
+ 
+-def read_video_npz(folder_path: Path) -> media._VideoArray:
+-    frame_paths = sorted(folder_path.glob("*.npz"))
++def read_video_npz(folder_path: Path, frame_names: list[str]) -> media._VideoArray:
++    frame_paths = [folder_path / f"dyn_mask_{Path(name).stem}.npz" for name in frame_names]
+     if not frame_paths:
+         raise FileNotFoundError(f"No mask npz files found in {folder_path}")
++    missing = [path for path in frame_paths if not path.exists()]
++    if missing:
++        raise FileNotFoundError(f"Missing {len(missing)} masks; first missing file is {missing[0]}")
+ 
+     first = frame_paths[0]
+     with np.load(first) as sample:
+@@ -103,6 +105,12 @@ def main():
+     parser.add_argument("--mask_dir", type=str, required=True, help="mask dir")
+     parser.add_argument("--out_dir", type=str, required=True, help="out dir")
+     parser.add_argument("--grid_size", type=int, default=4, help="grid size")
++    parser.add_argument(
++        "--frame_stride",
++        type=int,
++        default=1,
++        help="Track only every Nth input frame; must match the dataset frame stride",
++    )
+     parser.add_argument("--resize_height", type=int, default=256, help="resize height")
+     parser.add_argument("--resize_width", type=int, default=256, help="resize width")
+     parser.add_argument(
+@@ -118,9 +126,10 @@ def main():
+ 
+     folder_path = args.image_dir
+     mask_dir_path = _resolve_mask_dir(args.mask_dir, folder_path)
+-    frame_names = [
+-        os.path.basename(f) for f in sorted(glob.glob(os.path.join(folder_path, "*")))
+-    ]
++    if args.frame_stride < 1:
++        raise ValueError("frame_stride must be positive")
++    frame_paths = sorted(glob.glob(os.path.join(folder_path, "*")))[::args.frame_stride]
++    frame_names = [os.path.basename(f) for f in frame_paths]
+     out_dir = args.out_dir
+     os.makedirs(out_dir, exist_ok=True)
+ 
+@@ -154,7 +163,7 @@ def main():
+     resize_width = args.resize_width
+     grid_size = args.grid_size
+ 
+-    video = read_video(folder_path)
++    video = read_video(frame_paths)
+ 
+ 
+     num_frames, height, width = video.shape[0:3]
+@@ -163,7 +172,7 @@ def main():
+     #  masks = read_video(mask_dir)
+     #  print('VIDEO SHAPE OF', masks.shape)
+     #except: 
+-    masks = read_video_npz(mask_dir_path)[:]
++    masks = read_video_npz(mask_dir_path, frame_names)[:]
+     masks = (masks.reshape((num_frames, height, width, -1)) > 0).any(axis=-1)
+     print(f"{video.shape=} {masks.shape=} {masks.max()=} {masks.sum()=}")
+ 
+diff --git a/preproc/process_custom.py b/preproc/process_custom.py
+index 22ac7ef..bea99b6 100644
+--- a/preproc/process_custom.py
++++ b/preproc/process_custom.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import glob
+ import shlex
+ import subprocess
++import sys
+ from concurrent.futures import ProcessPoolExecutor
+ from pathlib import Path
+ 
+@@ -145,6 +146,8 @@ def _build_aligned_moge_cli_args(
+     min_valid_pixels: int,
+     store_pointcloud: bool,
+     overwrite: bool,
++    ego_prior_root: Path | None,
++    ego_confidence_threshold: float,
+ ) -> str:
+     args: list[str] = [
+         f"--seq-name {_quoted(seq_name)}",
+@@ -154,7 +157,10 @@ def _build_aligned_moge_cli_args(
+         f"--output-root {_quoted(str(output_root.resolve()))}",
+         f"--raw-root {_quoted(str(raw_root.resolve()))}",
+         f"--min-valid-pixels {min_valid_pixels}",
++        f"--ego-confidence-threshold {ego_confidence_threshold}",
+     ]
++    if ego_prior_root is not None:
++        args.append(f"--ego-prior-root {_quoted(str(ego_prior_root.resolve()))}")
+     if mask_root is not None:
+         args.append(f"--mask-root {_quoted(str(mask_root.resolve()))}")
+     if not store_pointcloud:
+@@ -178,6 +184,7 @@ def main(
+     track_model: str = "bootstapir",
+     run_tracks: bool = True,
+     tapir_torch: bool = True,
++    track_frame_stride: int = 3,
+     run_dust3r: bool = True,
+     dust3r_name: str = "dust3r",
+     dust3r_model: str = "naver/DUSt3R_ViTLarge_BaseDecoder_512_dpt",
+@@ -210,6 +217,9 @@ def main(
+     feature_width: int = 512,
+     feature_dim: int = 32,
+     feature_samples: int = 8192,
++    feature_num_crops_l0: int = 4,
++    feature_crop_layers: int = 1,
++    feature_crop_overlap_ratio: float = 0.5,
+     feature_frame_step: int = 3,
+     feature_max_frames: int | None = 300,
+     feature_save_viz: bool = True,
+@@ -236,6 +246,8 @@ def main(
+     aligned_moge_min_valid_pixels: int = 500,
+     aligned_moge_store_pointcloud: bool = True,
+     aligned_moge_overwrite: bool = True,
++    ego_prior_root: str | None = None,
++    ego_confidence_threshold: float = 0.2,
+ ) -> None:
+     if not img_dirs:
+         raise ValueError("img_dirs cannot be empty")
+@@ -284,6 +296,9 @@ def main(
+     mask_root_override = (
+         Path(dust3r_mask_root).expanduser().resolve() if dust3r_mask_root is not None else None
+     )
++    ego_prior_root_path = (
++        Path(ego_prior_root).expanduser().resolve() if ego_prior_root is not None else None
++    )
+ 
+     seq_names: list[str | None] = [None] * len(img_dirs)
+     if run_dust3r:
+@@ -327,6 +342,7 @@ def main(
+     seq_names = [name if name is None else str(name) for name in seq_names]
+ 
+     with ProcessPoolExecutor(max_workers=len(gpus)) as executor:
++        futures = []
+         submitted_dust3r: set[str] = set()
+         submitted_raw_moge: set[str] = set()
+         submitted_aligned_moge: set[str] = set()
+@@ -413,10 +429,12 @@ def main(
+                     min_valid_pixels=aligned_moge_min_valid_pixels,
+                     store_pointcloud=aligned_moge_store_pointcloud,
+                     overwrite=aligned_moge_overwrite,
++                    ego_prior_root=ego_prior_root_path,
++                    ego_confidence_threshold=ego_confidence_threshold,
+                 )
+                 submitted_aligned_moge.add(seq_name)
+ 
+-            executor.submit(
++            futures.append(executor.submit(
+                 process_sequence,
+                 gpu,
+                 img_dir,
+@@ -433,6 +451,7 @@ def main(
+                 run_tracks,
+                 track_model,
+                 tapir_torch,
++                track_frame_stride,
+                 run_dust3r and dust3r_cli_args is not None,
+                 dust3r_dir,
+                 dust3r_model,
+@@ -453,6 +472,9 @@ def main(
+                 feature_width,
+                 feature_dim,
+                 feature_samples,
++                feature_num_crops_l0,
++                feature_crop_layers,
++                feature_crop_overlap_ratio,
+                 feature_frame_step,
+                 feature_max_frames,
+                 feature_save_viz,
+@@ -472,7 +494,9 @@ def main(
+                 dust3r_cli_args,
+                 raw_moge_cli_args,
+                 aligned_moge_cli_args,
+-            )
++            ))
++        for future in futures:
++            future.result()
+ 
+ 
+ def process_sequence(
+@@ -491,6 +515,7 @@ def process_sequence(
+     run_tracks: bool,
+     track_model: str,
+     tapir_torch: bool,
++    track_frame_stride: int,
+     run_dust3r: bool,
+     dust3r_dir: str,
+     dust3r_model: str,
+@@ -511,6 +536,9 @@ def process_sequence(
+     feature_width: int,
+     feature_dim: int,
+     feature_samples: int,
++    feature_num_crops_l0: int,
++    feature_crop_layers: int,
++    feature_crop_overlap_ratio: float,
+     feature_frame_step: int,
+     feature_max_frames: int | None,
+     feature_save_viz: bool,
+@@ -532,6 +560,7 @@ def process_sequence(
+     aligned_moge_cli_args: str | None,
+ ) -> None:
+     dev_arg = f"CUDA_VISIBLE_DEVICES={gpu}"
++    python = _quoted(sys.executable)
+ 
+     # conda activate visprog
+     if run_automask:
+@@ -548,7 +577,7 @@ def process_sequence(
+         if mask_root.name == img_path.name:
+             mask_root = mask_root.parent
+         automask_cmd = (
+-            f"{dev_arg} python AutoMask/custom_mask.py --video_dir {_quoted(str(video_root))} "
++            f"{dev_arg} {python} AutoMask/custom_mask.py --video_dir {_quoted(str(video_root))} "
+             f"--save_dir {_quoted(str(mask_root))} --seq {_quoted(img_path.name)} "
+             f"--text_prompt {_quoted(automask_prompt)}"
+         )
+@@ -557,7 +586,7 @@ def process_sequence(
+         _run_command(automask_cmd)
+ 
+         vis_cmd = (
+-            f"{dev_arg} python AutoMask/visualize_masks.py --video_dir {_quoted(str(video_root))} "
++            f"{dev_arg} {python} AutoMask/visualize_masks.py --video_dir {_quoted(str(video_root))} "
+             f"--mask_dir {_quoted(str(mask_root))} --seq {_quoted(img_path.name)}"
+         )
+         if automask_overwrite:
+@@ -567,15 +596,15 @@ def process_sequence(
+     if run_tracks:
+         track_script = "compute_tracks_torch.py" if tapir_torch else "compute_tracks_jax.py"
+         track_cmd = (
+-            f"{dev_arg} python {track_script} --model_type {track_model} "
++            f"{dev_arg} {python} {track_script} --model_type {track_model} "
+             f"--image_dir {_quoted(img_dir)} --mask_dir {_quoted(mask_dir)} "
+-            f"--out_dir {_quoted(track_dir)}"
++            f"--out_dir {_quoted(track_dir)} --frame_stride {track_frame_stride}"
+         )
+         _run_command(track_cmd)
+ 
+     if run_features:
+         feature_cmd = (
+-            f"{dev_arg} python compute_dinofeatures.py --img_dir {_quoted(img_dir)} "
++            f"{dev_arg} {python} compute_dinofeatures.py --img_dir {_quoted(img_dir)} "
+             f"--out_dir {_quoted(feature_dir)} --device cuda "
+             f"--model_name {_quoted(feature_model)} --output_height {feature_height} "
+             f"--output_width {feature_width} --output_dim {feature_dim} "
+@@ -594,15 +623,15 @@ def process_sequence(
+         _run_command(feature_cmd)
+ 
+     if raw_moge_cli_args:
+-        raw_cmd = f"{dev_arg} python compute_raw_moge_depth.py {raw_moge_cli_args}"
++        raw_cmd = f"{dev_arg} {python} compute_raw_moge_depth.py {raw_moge_cli_args}"
+         _run_command(raw_cmd)
+ 
+     if run_dust3r and dust3r_cli_args:
+-        dust_cmd = f"{dev_arg} python compute_dust3r.py {dust3r_cli_args}"
++        dust_cmd = f"{dev_arg} {python} compute_dust3r.py {dust3r_cli_args}"
+         _run_command(dust_cmd)
+ 
+     if aligned_moge_cli_args:
+-        aligned_cmd = f"{dev_arg} python compute_aligned_moge_depth.py {aligned_moge_cli_args}"
++        aligned_cmd = f"{dev_arg} {python} compute_aligned_moge_depth.py {aligned_moge_cli_args}"
+         _run_command(aligned_cmd)
+ 
+ if __name__ == "__main__":

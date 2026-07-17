@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+*.egg-info/
+*.log
+.env
+
+# Reproducible generated artifacts
+data/processed/
+outputs/
+
+# Large local assets. These are transferred with rsync, never Git.
+dataset/
+downloads/
+*.ckpt
+*.pth
+*.bin
+*.ply
+*.pkl
+*.npy
+
+# Backend-generated data (the backend source itself is a Git submodule).
+third_party/MonoFusion/_raw_data/
+third_party/MonoFusion/data/
+third_party/MonoFusion/results*/
+third_party/MonoFusion/preproc/checkpoints/
+third_party/EgoMono4D/cache/
